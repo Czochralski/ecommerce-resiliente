@@ -29,5 +29,32 @@ services:
       - pagamento-service
       - entrega-service
 
-  # PASSO 5: aqui entram prometheus e grafana
-  # PASSO 7: aqui entra o APM (Grafana Tempo + OpenTelemetry)
+  # ---------------------------------------------------------------- PASSO 4: monitoramento
+  # Prometheus: a cada 5s busca as métricas em /actuator/prometheus de cada serviço
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - loja-bff
+
+  # Grafana: painel já provisionado (datasource + dashboard), login admin / admin
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/resilience4j-circuit-breakers.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
+  # PASSO 6: aqui entra o APM (Grafana Tempo + OpenTelemetry)

@@ -16,10 +16,13 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus,metrics   # PASSO 4: prometheus
   endpoint:
     health:
       show-details: always
+  metrics:
+    tags:
+      application: ${spring.application.name}   # PASSO 4: identifica o serviço em todas as métricas
 
 logging:
   level:

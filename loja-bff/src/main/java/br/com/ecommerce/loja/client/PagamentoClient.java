@@ -2,6 +2,7 @@ package br.com.ecommerce.loja.client;
 
 import br.com.ecommerce.loja.client.dto.PagamentoDto;
 import br.com.ecommerce.loja.client.dto.PagamentoRequestDto;
+import br.com.ecommerce.loja.common.FallbackMetrics;
 import br.com.ecommerce.loja.common.MotivoFalha;
 import br.com.ecommerce.loja.common.Resultado;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
@@ -29,6 +30,7 @@ public class PagamentoClient {
 
     @Qualifier("pagamentoRestClient")
     private final RestClient restClient;
+    private final FallbackMetrics fallbackMetrics;   // PASSO 4
 
     /** PASSO 2: nome do Circuit Breaker; liga esta classe ao bloco resilience4j.circuitbreaker.instances.pagamento do application.yml */
     public static final String CIRCUIT_BREAKER = "pagamento";
@@ -58,6 +60,7 @@ public class PagamentoClient {
         if (causa instanceof HttpClientErrorException erroDoCliente) {
             throw erroDoCliente; // dados inválidos: não é falha do serviço
         }
+        fallbackMetrics.registrar(CIRCUIT_BREAKER, causa);   // PASSO 4
         PagamentoDto pendente = PagamentoDto.builder()
                 .transacaoId("PENDENTE-" + UUID.randomUUID())
                 .pedidoId(request.getPedidoId())

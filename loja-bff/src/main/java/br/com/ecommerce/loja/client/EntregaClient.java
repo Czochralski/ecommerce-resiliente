@@ -1,6 +1,7 @@
 package br.com.ecommerce.loja.client;
 
 import br.com.ecommerce.loja.client.dto.FreteDto;
+import br.com.ecommerce.loja.common.FallbackMetrics;
 import br.com.ecommerce.loja.common.MotivoFalha;
 import br.com.ecommerce.loja.common.Resultado;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
@@ -26,6 +27,7 @@ public class EntregaClient {
 
     @Qualifier("entregaRestClient")
     private final RestClient restClient;
+    private final FallbackMetrics fallbackMetrics;   // PASSO 4
 
     /** PASSO 2: nome do Circuit Breaker; liga esta classe ao bloco resilience4j.circuitbreaker.instances.entrega do application.yml */
     public static final String CIRCUIT_BREAKER = "entrega";
@@ -53,6 +55,7 @@ public class EntregaClient {
         if (causa instanceof HttpClientErrorException erroDoCliente) {
             throw erroDoCliente; // CEP inválido etc.
         }
+        fallbackMetrics.registrar(CIRCUIT_BREAKER, causa);   // PASSO 4
         BigDecimal valor = FRETE_CONTINGENCIA_BASE
                 .add(FRETE_CONTINGENCIA_POR_KG.multiply(BigDecimal.valueOf(pesoKg)))
                 .setScale(2, RoundingMode.HALF_UP);

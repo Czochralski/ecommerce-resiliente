@@ -1,5 +1,7 @@
 package br.com.ecommerce.pagamento.chaos;
 
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -15,10 +17,12 @@ import java.util.concurrent.atomic.AtomicReference;
 public class ChaosService {
 
     private final ChaosProperties properties;
+    private final MeterRegistry meterRegistry;
     private final AtomicReference<ChaosSettings> atual = new AtomicReference<>();
 
-    public ChaosService(ChaosProperties properties) {
+    public ChaosService(ChaosProperties properties, MeterRegistry meterRegistry) {
         this.properties = properties;
+        this.meterRegistry = meterRegistry;
         this.atual.set(normalizar(new ChaosSettings(properties.getMode(), null, null)));
         log.info("Simulação de falhas inicial: {}", atual.get());
     }
@@ -48,14 +52,17 @@ public class ChaosService {
                 // funcionamento normal
             }
             case LATENCY, TIMEOUT -> {
+                registrar(s.getMode());
                 log.info("[chaos:{}] {} vai demorar {} ms", s.getMode(), operacao, s.getLatencyMs());
                 dormir(s.getLatencyMs());
             }
             case ERROR -> {
+                registrar(s.getMode());
                 throw new ChaosException("Falha simulada (ERROR) em " + operacao);
             }
             case INTERMITTENT -> {
                 if (ThreadLocalRandom.current().nextInt(100) < s.getFailureRate()) {
+                    registrar(s.getMode());
                     throw new ChaosException("Falha intermitente simulada em " + operacao);
                 }
             }
@@ -73,6 +80,15 @@ public class ChaosService {
         return new ChaosSettings(mode, latencia, taxa);
     }
 
+
+    /** PASSO 4: métrica chaos_injecoes_total{mode}, para o Grafana mostrar as falhas injetadas. */
+    private void registrar(ChaosMode mode) {
+        Counter.builder("chaos.injecoes")
+                .description("Quantidade de falhas injetadas pela simulação")
+                .tag("mode", mode.name())
+                .register(meterRegistry)
+                .increment();
+    }
 
     private static void dormir(long ms) {
         try {

@@ -1,6 +1,7 @@
 package br.com.ecommerce.loja.client;
 
 import br.com.ecommerce.loja.client.dto.ProdutoDto;
+import br.com.ecommerce.loja.common.FallbackMetrics;
 import br.com.ecommerce.loja.common.MotivoFalha;
 import br.com.ecommerce.loja.common.Resultado;
 import br.com.ecommerce.loja.common.ServicoIndisponivelException;
@@ -29,6 +30,7 @@ public class CatalogoClient {
 
     @Qualifier("catalogoRestClient")
     private final RestClient restClient;
+    private final FallbackMetrics fallbackMetrics;   // PASSO 4
 
     /** PASSO 2: nome do Circuit Breaker; liga esta classe ao bloco resilience4j.circuitbreaker.instances.catalogo do application.yml */
     public static final String CIRCUIT_BREAKER = "catalogo";
@@ -67,6 +69,7 @@ public class CatalogoClient {
     // + um Throwable no final, e o MESMO tipo de retorno.
 
     public Resultado<List<ProdutoDto>> listarProdutosFallback(Throwable causa) {
+        fallbackMetrics.registrar(CIRCUIT_BREAKER, causa);   // PASSO 4
         List<ProdutoDto> doCache = cache.values().stream()
                 .sorted(Comparator.comparing(ProdutoDto::getId))
                 .toList();
@@ -81,6 +84,7 @@ public class CatalogoClient {
         if (causa instanceof HttpClientErrorException erroDoCliente) {
             throw erroDoCliente; // ex.: 404 - não é falha do serviço, repassa ao cliente
         }
+        fallbackMetrics.registrar(CIRCUIT_BREAKER, causa);   // PASSO 4
         ProdutoDto produto = cache.get(id);
         if (produto == null) {
             throw new ServicoIndisponivelException(

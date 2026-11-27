@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Loja (BFF): é aqui que ficam os Circuit Breakers do Resilience4j
+  - job_name: loja-bff
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["loja-bff:8080"]
+
+  # Serviços protegidos: latência real e falhas injetadas pela simulação
+  - job_name: servicos
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - catalogo-service:8081
+          - pagamento-service:8082
+          - entrega-service:8083

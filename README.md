@@ -20,7 +20,7 @@ Os três serviços sofrem com lentidão e indisponibilidade parcial, afetando a 
 | 1 | Timeout | Threads presas para sempre esperando um serviço lento | [`timeout`](https://github.com/Czochralski/ecommerce-resiliente/tree/timeout) | ✅ |
 | 2 | Circuit Breaker com Resilience4j | Insistir num serviço que já está falhando | [`circuit-breaker`](https://github.com/Czochralski/ecommerce-resiliente/tree/circuit-breaker) | ✅ |
 | 3 | Fallback | Erro exposto ao usuário | [`fallback`](https://github.com/Czochralski/ecommerce-resiliente/tree/fallback) | ✅ |
-| 4 | Métricas com Prometheus e Grafana | Ver o circuito abrir e fechar em tempo real | `metricas` | ⏳ |
+| 4 | Métricas com Prometheus e Grafana | Ver o circuito abrir e fechar em tempo real | [`metricas`](https://github.com/Czochralski/ecommerce-resiliente/tree/metricas) | ✅ |
 | 5 | Retry e Bulkhead | Falhas rápidas e isolamento de threads | `retry-bulkhead` | ⏳ |
 | 6 | APM (OpenTelemetry + Grafana Tempo) | Ver o caminho de cada requisição entre os serviços | `apm` | ⏳ |
 
@@ -592,3 +592,233 @@ Com o fallback, **nenhuma chamada devolveu erro ao usuário** nos quatro cenári
 O fallback é uma **decisão de negócio**: cada serviço tem uma contingência que faz sentido para ele (cache, pendência, estimativa), e o usuário é informado quando a resposta não é a definitiva.
 
 **O que ainda falta:** tudo isso só é visível pelo terminal e pelos logs. Ninguém da equipe saberia que o pagamento ficou 10 minutos em contingência. Monitorar os circuitos e os fallbacks em tempo real é o papel das **métricas com Prometheus e Grafana** (Passo 4).
+
+---
+
+## Passo 4: Métricas com Prometheus e Grafana
+
+**Problema do Passo 3:** a resiliência funciona, mas só é visível no terminal e nos logs. Ninguém da equipe saberia que o Pagamento passou 10 minutos em contingência, nem quantos clientes receberam frete estimado.
+
+**Solução:** transformar o comportamento dos circuitos em **métricas**, coletá-las com o **Prometheus** e exibi-las em tempo real num painel do **Grafana**.
+
+```
+serviços (Micrometer) --/actuator/prometheus--> Prometheus (coleta a cada 5s) --PromQL--> Grafana (painel)
+```
+
+### Arquivos alterados
+
+| Arquivo | O que mudou |
+|---|---|
+| `loja-bff/pom.xml` | `resilience4j-micrometer` (publica as métricas dos circuitos) e `micrometer-registry-prometheus` (formato do Prometheus) |
+| `*-service/pom.xml` (os 3 serviços) | `micrometer-registry-prometheus` |
+| `application.yml` (os 4) | endpoint `/actuator/prometheus` exposto + tag `application` em todas as métricas |
+| `loja-bff/.../common/FallbackMetrics.java` (novo) | métrica customizada `loja_fallback_total{servico, motivo}` |
+| `loja-bff/.../client/*Client.java` | cada fallback registra a métrica |
+| `*-service/.../chaos/ChaosService.java` | métrica `chaos_injecoes_total{mode}`: quantas falhas a simulação injetou |
+| `docker-compose.yml` | containers `prometheus` (porta 9090) e `grafana` (porta 3000) |
+| `monitoring/prometheus/prometheus.yml` (novo) | quais serviços o Prometheus coleta e de quanto em quanto tempo |
+| `monitoring/grafana/provisioning/` (novo) | datasource do Prometheus + provider do painel, carregados automaticamente |
+| `monitoring/grafana/dashboards/resilience4j-circuit-breakers.json` (novo) | o painel |
+
+### Onde fica cada coisa
+
+**1. Gerar as métricas: Micrometer**
+
+O Micrometer é a "fachada" de métricas do Spring Boot. Com o `resilience4j-micrometer` no classpath, o Resilience4j registra sozinho as métricas de cada circuito. Com o `micrometer-registry-prometheus`, o Actuator passa a expô-las no formato do Prometheus:
+
+```yaml
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,circuitbreakers,circuitbreakerevents,prometheus,metrics
+  metrics:
+    tags:
+      application: ${spring.application.name}   # identifica o serviço em cada métrica
+```
+
+Basta abrir http://localhost:8080/actuator/prometheus para ver as métricas em texto.
+
+**2. Uma métrica própria: `FallbackMetrics`**
+
+```java
+Counter.builder("loja.fallback")                 // no Prometheus vira loja_fallback_total
+        .tag("servico", servico)                 // catalogo, pagamento ou entrega
+        .tag("motivo", causa instanceof CallNotPermittedException ? "circuito_aberto" : "falha_na_chamada")
+        .register(meterRegistry)
+        .increment();
+```
+
+**3. Coletar: `monitoring/prometheus/prometheus.yml`**
+
+```yaml
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: loja-bff
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["loja-bff:8080"]
+  - job_name: servicos
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: [catalogo-service:8081, pagamento-service:8082, entrega-service:8083]
+```
+
+O Prometheus funciona por *pull*: ele vai até cada serviço buscar as métricas. Os nomes `loja-bff:8080` etc. são os nomes dos serviços no `docker-compose`.
+
+**4. Exibir: Grafana provisionado**
+
+O Grafana sobe já com o datasource do Prometheus e o painel carregados dos arquivos em `monitoring/grafana/`, sem configuração manual.
+
+### As métricas usadas no painel
+
+| Métrica | Tipo | O que significa |
+|---|---|---|
+| `resilience4j_circuitbreaker_state{name, state}` | gauge | 1 no estado atual do circuito, 0 nos outros |
+| `resilience4j_circuitbreaker_calls_seconds_count{kind}` | timer | chamadas por resultado: `successful`, `failed`, `ignored` |
+| `resilience4j_circuitbreaker_not_permitted_calls_total` | counter | chamadas bloqueadas com o circuito aberto |
+| `resilience4j_circuitbreaker_failure_rate` | gauge | % de falhas na janela de 5 chamadas (-1 = janela incompleta) |
+| `resilience4j_circuitbreaker_slow_call_rate` | gauge | % de chamadas lentas na janela |
+| `resilience4j_circuitbreaker_buffered_calls{kind}` | gauge | chamadas na janela, por resultado |
+| `loja_fallback_total{servico, motivo}` | counter | respostas de contingência (métrica própria) |
+| `chaos_injecoes_total{mode}` | counter | falhas injetadas pela simulação (métrica própria) |
+| `http_server_requests_seconds` | timer | latência medida dentro de cada serviço (Spring Boot) |
+
+### Os painéis
+
+| Painel | O que mostra |
+|---|---|
+| **Estado atual** | CLOSED (verde), OPEN (vermelho), HALF_OPEN (amarelo) de cada circuito |
+| **Linha do tempo dos estados** | quando cada circuito abriu, quanto tempo ficou aberto e quando fechou |
+| **Falhas registradas / chamadas bloqueadas** | totais desde o início |
+| **Chamadas por segundo por resultado** | sucesso, falha e bloqueio ao longo do tempo |
+| **Taxa de falhas e de chamadas lentas (%)** | sobe até a linha vermelha de 100% no momento em que o circuito abre |
+| **Chamadas na janela deslizante** | a janela de 5 chamadas que decide a abertura |
+| **Latência média das chamadas protegidas** | despenca quando o circuito abre (o fallback responde na hora) |
+| **Respostas de contingência por segundo** | fallbacks por serviço e motivo |
+| **Latência nos serviços / falhas injetadas** | o lado dos serviços: o que a simulação está fazendo |
+
+O estado vira número para caber num gráfico: `0 = CLOSED`, `1 = OPEN`, `2 = HALF_OPEN`, com a consulta `max by (name) (state{state="open"}) + 2 * max by (name) (state{state="half_open"})`.
+
+### Teste
+
+Este teste roda na tag `metricas`:
+
+```bash
+git checkout metricas
+docker compose up -d --build
+```
+
+O `--build` reconstrói os **4 serviços**, porque todos ganharam a dependência do Prometheus, e sobe os containers novos do Prometheus e do Grafana.
+
+1. Confira se está tudo de pé:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo4.ps1 verificar
+   ```
+   Os 4 alvos devem aparecer como **up** no Prometheus (também visível em http://localhost:9090/targets).
+2. Abra o Grafana em http://localhost:3000 (usuário `admin`, senha `admin`). O painel **"E-commerce Resiliente - Circuit Breakers (Resilience4j)"** abre como página inicial.
+3. Com o painel aberto ao lado, rode o roteiro (~3 minutos):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo4.ps1 roteiro
+   ```
+
+| Fase | Duração | O que acontece | O que ver no Grafana |
+|---|---|---|---|
+| 1 | 30s | Tudo normal | Tudo verde, chamadas com sucesso |
+| 2 | 40s | Pagamento com timeout | `pagamento` em OPEN, latência caindo, fallbacks subindo |
+| 3 | 40s | Pagamento recuperado; Entrega intermitente (60%) | `pagamento` fecha; `entrega` oscila entre os estados |
+| 4 | 40s | Catálogo com alta latência (3s) | taxa de chamadas lentas do `catalogo` em 100%, circuito abre |
+| 5 | 30s | Tudo normal | todos voltam a CLOSED |
+
+### Resultado obtido
+
+**Verificação do monitoramento:**
+
+```
+   [ok] loja-bff expõe /actuator/prometheus (18 séries de resilience4j_circuitbreaker_state)
+   [up] Prometheus -> loja-bff:8080
+   [up] Prometheus -> catalogo-service:8081
+   [up] Prometheus -> pagamento-service:8082
+   [up] Prometheus -> entrega-service:8083
+   [ok] Grafana no ar (versão 11.3.0) -> http://localhost:3000  (admin / admin)
+```
+
+**Prometheus coletando os 4 serviços** (http://localhost:9090/targets):
+
+![Alvos do Prometheus](docs/evidencias/passo4-prometheus-targets.png)
+
+**Roteiro de ~3 minutos com tráfego contínuo** (estado dos circuitos a cada 5s):
+
+```
+Fase 1 (30s): tudo normal
+   [ 30s] catalogo=CLOSED    pagamento=CLOSED    entrega=CLOSED
+   ...    (igual até o fim da fase)
+
+Fase 2 (40s): Pagamento com TIMEOUT
+   [ 40s] catalogo=CLOSED    pagamento=CLOSED    entrega=CLOSED
+   [ 35s] catalogo=CLOSED    pagamento=OPEN      entrega=CLOSED
+   [ 30s] catalogo=CLOSED    pagamento=OPEN      entrega=CLOSED
+   [ 25s] catalogo=CLOSED    pagamento=HALF_OPEN entrega=CLOSED
+   [ 20s] catalogo=CLOSED    pagamento=OPEN      entrega=CLOSED
+   [ 15s] catalogo=CLOSED    pagamento=OPEN      entrega=CLOSED
+   [  9s] catalogo=CLOSED    pagamento=OPEN      entrega=CLOSED
+   [  4s] catalogo=CLOSED    pagamento=OPEN      entrega=CLOSED
+
+Fase 3 (40s): Pagamento recuperado, Entrega INTERMITENTE (60%)
+   [ 40s] catalogo=CLOSED    pagamento=OPEN      entrega=CLOSED
+   [ 35s] catalogo=CLOSED    pagamento=CLOSED    entrega=CLOSED
+   [ 30s] catalogo=CLOSED    pagamento=CLOSED    entrega=CLOSED
+   [ 25s] catalogo=CLOSED    pagamento=CLOSED    entrega=OPEN
+   [ 20s] catalogo=CLOSED    pagamento=CLOSED    entrega=HALF_OPEN
+   [ 15s] catalogo=CLOSED    pagamento=CLOSED    entrega=CLOSED
+   [ 10s] catalogo=CLOSED    pagamento=CLOSED    entrega=OPEN
+   [  4s] catalogo=CLOSED    pagamento=CLOSED    entrega=OPEN
+
+Fase 4 (40s): Entrega estável, Catálogo com ALTA LATÊNCIA (3s)
+   [ 40s] catalogo=CLOSED    pagamento=CLOSED    entrega=CLOSED
+   [ 35s] catalogo=OPEN      pagamento=CLOSED    entrega=CLOSED
+   [ 30s] catalogo=OPEN      pagamento=CLOSED    entrega=CLOSED
+   [ 25s] catalogo=HALF_OPEN pagamento=CLOSED    entrega=CLOSED
+   [ 20s] catalogo=OPEN      pagamento=CLOSED    entrega=CLOSED
+   [ 15s] catalogo=OPEN      pagamento=CLOSED    entrega=CLOSED
+   [ 10s] catalogo=HALF_OPEN pagamento=CLOSED    entrega=CLOSED
+   [  4s] catalogo=OPEN      pagamento=CLOSED    entrega=CLOSED
+
+Fase 5 (30s): tudo normal de novo
+   [ 30s] catalogo=OPEN      pagamento=CLOSED    entrega=CLOSED
+   [ 25s] catalogo=CLOSED    pagamento=CLOSED    entrega=CLOSED
+   ...    (igual até o fim da fase)
+
+Fim do roteiro: 356 rodadas de tráfego (1068 requisições).
+```
+
+**Painel do Grafana durante o roteiro:**
+
+![Painel do Grafana após o roteiro](docs/evidencias/passo4-grafana-painel.png)
+
+O que o painel mostra:
+
+- **Estado atual:** os três circuitos de volta a CLOSED, depois do roteiro.
+- **Falhas registradas:** entrega 28, pagamento 14 e **catálogo 0**. O catálogo abriu **sem nenhuma falha**: só por lentidão.
+- **Chamadas bloqueadas pelo circuito aberto:** catálogo 70, pagamento 66 e entrega 38. Foram chamadas que nem chegaram ao serviço doente e foram respondidas na hora pelo fallback.
+- **Linha do tempo dos estados:** os períodos em vermelho (OPEN) e amarelo (HALF_OPEN) de cada circuito, na ordem do roteiro: pagamento (fase 2), entrega (fase 3) e catálogo (fase 4).
+- **Taxa de falhas na janela:** chega a 100%, a linha vermelha, exatamente quando o circuito abre.
+
+### Conclusão
+
+O monitoramento passou a mostrar em tempo real o que antes só aparecia no terminal. O Prometheus coletou as métricas dos **4 serviços** a cada 5s, e o painel do Grafana subiu já configurado, sem nenhum passo manual.
+
+O roteiro, com **1.068 requisições** em ~3 minutos, mostrou o ciclo dos três circuitos sob tráfego contínuo:
+
+- **Pagamento com timeout:** abriu em menos de 5s e ficou alternando entre OPEN e HALF_OPEN enquanto o serviço continuava travado. A cada 10s o circuito testava o serviço, os testes falhavam e ele reabria. Assim que o serviço voltou (início da fase 3), fechou em menos de 5s.
+- **Entrega intermitente (60%):** com o tráfego contínuo, as sequências de 5 falhas apareceram várias vezes, e o circuito oscilou entre CLOSED, OPEN e HALF_OPEN dentro da mesma fase. É o comportamento esperado para um serviço instável, e não totalmente fora.
+- **Catálogo com alta latência:** abriu por **lentidão**, sem nenhum erro, e repetiu o ciclo OPEN → HALF_OPEN → OPEN enquanto o serviço seguia lento. Na fase 5, com a latência normalizada, fechou.
+
+O painel confirma os números: **0 falhas** registradas no catálogo, que mesmo assim abriu (por lentidão), e **174 chamadas bloqueadas** no total (70 + 66 + 38). Sem o Circuit Breaker, cada uma delas teria ido a um serviço doente, e no caso do pagamento esperado 2s de timeout.
+
+A métrica própria `loja_fallback_total` complementa as do Resilience4j: além de saber **que** o circuito abriu, a equipe vê **quantos usuários** receberam uma resposta de contingência, e por quê (falha na chamada ou circuito aberto).
+
+Com isso o desafio fica completo: **Circuit Breaker** nos três serviços (Passo 2), **simulação** dos três cenários de falha (Passos 2 e 3) e **métricas no Prometheus e no Grafana**, rodando em Docker (Passo 4).
+
+**O que ainda dá para melhorar:** as métricas mostram *quanto* e *quando*, mas não o caminho de uma requisição específica entre os serviços ("este checkout levou 2s, e 2s foram esperando o Pagamento"). Isso é o papel do **APM com rastreamento distribuído** (Passo 6). Antes dele vem o Passo 5, com **Retry e Bulkhead**, padrões que complementam o Circuit Breaker.

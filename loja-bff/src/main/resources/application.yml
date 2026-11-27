@@ -65,13 +65,17 @@ management:
     web:
       exposure:
         # PASSO 2: circuitbreakers e circuitbreakerevents mostram o estado e o histórico de cada circuito
-        include: health,info,circuitbreakers,circuitbreakerevents
+        # PASSO 4: prometheus (para o Prometheus coletar) e metrics (para consultar no navegador)
+        include: health,info,circuitbreakers,circuitbreakerevents,prometheus,metrics
   endpoint:
     health:
       show-details: always
   health:
     circuitbreakers:
       enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}   # PASSO 4: identifica a loja em todas as métricas
 
 logging:
   level:
