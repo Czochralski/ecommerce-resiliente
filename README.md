@@ -14,17 +14,17 @@ Os três serviços sofrem com lentidão e indisponibilidade parcial, afetando a 
 
 ## Roteiro
 
-| Passo | Padrão | Problema que resolve | Status |
-|---|---|---|---|
-| 0 | Sistema sem proteção | Mostra o problema: falha em cascata | ✅ |
-| 1 | Timeout | Threads presas para sempre esperando um serviço lento | ⏳ |
-| 2 | Circuit Breaker com Resilience4j | Insistir num serviço que já está falhando | ⏳ |
-| 3 | Fallback | Erro exposto ao usuário | ⏳ |
-| 4 | Métricas com Prometheus e Grafana | Ver o circuito abrir e fechar em tempo real | ⏳ |
-| 5 | Retry e Bulkhead | Falhas rápidas e isolamento de threads | ⏳ |
-| 6 | APM (OpenTelemetry + Grafana Tempo) | Ver o caminho de cada requisição entre os serviços | ⏳ |
+| Passo | Padrão | Problema que resolve | Tag | Status |
+|---|---|---|---|---|
+| 0 | Sistema sem proteção | Mostra o problema: falha em cascata | [`sem-protecao`](https://github.com/Czochralski/ecommerce-resiliente/tree/sem-protecao) | ✅ |
+| 1 | Timeout | Threads presas para sempre esperando um serviço lento | [`timeout`](https://github.com/Czochralski/ecommerce-resiliente/tree/timeout) | ✅ |
+| 2 | Circuit Breaker com Resilience4j | Insistir num serviço que já está falhando | `circuit-breaker` | ⏳ |
+| 3 | Fallback | Erro exposto ao usuário | `fallback` | ⏳ |
+| 4 | Métricas com Prometheus e Grafana | Ver o circuito abrir e fechar em tempo real | `metricas` | ⏳ |
+| 5 | Retry e Bulkhead | Falhas rápidas e isolamento de threads | `retry-bulkhead` | ⏳ |
+| 6 | APM (OpenTelemetry + Grafana Tempo) | Ver o caminho de cada requisição entre os serviços | `apm` | ⏳ |
 
-Para ver o código de um passo específico, use o histórico de commits (ou as tags `passo-N`, quando existirem).
+Cada passo é um commit na `main`, marcado com uma tag. Para rodar o projeto como estava num passo: `git checkout <tag>`. Para ver só o que um passo mudou: `git diff sem-protecao timeout` (ou, no GitHub, `compare/sem-protecao...timeout`).
 
 ## Arquitetura
 
@@ -103,3 +103,44 @@ O script trava o Pagamento por 60s e dispara 12 pagamentos ao mesmo tempo. Com s
 
 A vitrine passou de 0,26s para **nenhuma resposta em 20s**, mesmo sem depender do Pagamento. Isso é a **falha em cascata**: um serviço lento prende as threads de quem o chama e derruba funcionalidades que nem dependem dele. Um serviço lento é mais perigoso que um serviço fora do ar, porque o fora do ar recusa a conexão na hora, enquanto o lento segura a thread até desistir.
 
+---
+
+## Passo 1: Timeout
+
+**Problema do Passo 0:** sem timeout, a loja espera o serviço pelo tempo que ele quiser, com a thread presa o tempo todo.
+
+**Solução:** um limite de espera em cada chamada. Estourou o limite, a loja desiste, recebe uma exceção e a thread fica livre para atender outra requisição.
+
+### Arquivos alterados (`loja-bff`)
+
+| Arquivo | O que mudou |
+|---|---|
+| `src/main/resources/application.yml` | `connect-timeout` e `read-timeout` em cada serviço (pagamento e entrega: 2s; catálogo: 5s) |
+| `config/ServicosProperties.java` | campos `connectTimeout` e `readTimeout` (`Duration`), que recebem os valores do YAML |
+| `config/RestClientConfig.java` | método `criar(...)`: aplica os timeouts na `SimpleClientHttpRequestFactory` de cada `RestClient` |
+| `controller/ApiExceptionHandler.java` (novo) | timeout vira **HTTP 504**; erro 5xx do serviço vira **502**; 4xx é repassado |
+
+O caminho do valor: `application.yml` (`read-timeout: 2s`) → `ServicosProperties` (`readTimeout`) → `RestClientConfig.criar()` → `factory.setReadTimeout(...)`.
+
+- **connect-timeout:** tempo máximo para abrir a conexão (estoura quando o servidor nem atende).
+- **read-timeout:** tempo máximo esperando a resposta depois de conectado (estoura quando o servidor está lento).
+
+### Teste
+
+O `demo-passo1` repete o ataque do Passo 0 e acrescenta duas verificações: um pagamento isolado com o serviço travado e um ataque maior, com 60 pagamentos.
+
+```bash
+docker compose up -d --build loja-bff
+./scripts/demo-passo1.sh
+```
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo1.ps1
+```
+
+### Resultado obtido
+
+<!-- cole aqui a saída do demo-passo1 -->
+
+### Conclusão
+
+<!-- escrever depois do teste: o tempo do pagamento com timeout, a vitrine com 12 e com 60 pagamentos -->

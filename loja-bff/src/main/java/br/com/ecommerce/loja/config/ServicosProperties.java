@@ -3,6 +3,8 @@ package br.com.ecommerce.loja.config;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.time.Duration;
+
 /**
  * Lê o bloco "servicos:" do application.yml.
  */
@@ -17,6 +19,7 @@ public class ServicosProperties {
     @Data
     public static class Servico {
         private String url;
-        // PASSO 1: aqui entram connectTimeout e readTimeout
+        private Duration connectTimeout = Duration.ofSeconds(1);  // tempo máximo para CONECTAR
+        private Duration readTimeout = Duration.ofSeconds(3);     // tempo máximo esperando a RESPOSTA
     }
 }

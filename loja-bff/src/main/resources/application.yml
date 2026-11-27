@@ -14,13 +14,17 @@ spring:
 servicos:
   catalogo:
     url: ${CATALOGO_URL:http://localhost:8081}
+    connect-timeout: 1s
+    read-timeout: 5s
   pagamento:
     url: ${PAGAMENTO_URL:http://localhost:8082}
+    connect-timeout: 1s
+    read-timeout: 2s
   entrega:
     url: ${ENTREGA_URL:http://localhost:8083}
-  # PASSO 1: aqui entram connect-timeout e read-timeout de cada serviço
+    connect-timeout: 1s
+    read-timeout: 2s
 
-# PASSO 4: aqui entra o bloco "resilience4j:" com a configuração do Circuit Breaker
 
 management:
   endpoints:
