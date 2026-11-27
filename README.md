@@ -139,8 +139,33 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo1.ps1
 
 ### Resultado obtido
 
-<!-- cole aqui a saída do demo-passo1 -->
+1) Tudo normal
+   GET  /api/loja/produtos                       HTTP 200 em 0,16s
+   POST /api/loja/pagamentos                     HTTP 200 em 0,17s
+
+2) Sabotando o Pagamento: cada pagamento passa a demorar 60s
+   POST /api/loja/pagamentos                     HTTP 500 em 2,03s
+   -> HTTP 504 em ~2s: a loja DESISTIU no read-timeout em vez de esperar 60s.
+
+3) O mesmo ataque do Passo 0: 12 pagamentos ao mesmo tempo
+   GET  /api/loja/produtos                       HTTP 200 em 0,02s
+   -> A vitrine voltou a responder: cada thread fica presa no máximo 2s, não 60s.
+
+4) O LIMITE do timeout: 60 pagamentos de uma vez
+   GET  /api/loja/produtos                       HTTP 200 em 11,52s
+   -> Mais lenta: 10 threads x 2s de espera = no máximo 5 pagamentos por segundo.
+      A loja continua INSISTINDO num serviço que já sabemos que está ruim.
+      É isso que o Circuit Breaker (Passo 2) resolve: parar de chamar quem está falhando.
+
+5) Voltando ao normal
+   POST /api/loja/pagamentos                     HTTP 200 em 0,08s
 
 ### Conclusão
 
-<!-- escrever depois do teste: o tempo do pagamento com timeout, a vitrine com 12 e com 60 pagamentos -->
+O timeout resolveu o problema do Passo 0. Com o Pagamento travado por 60s, cada pagamento passou a falhar em **[~2s]** com HTTP **504**, em vez de esperar o serviço indefinidamente. Assim, a thread da loja fica presa no máximo 2s e volta a atender outras requisições.
+
+Com isso, o mesmo ataque do Passo 0 (12 pagamentos ao mesmo tempo) **não derrubou mais a vitrine**: ela respondeu em **[X,XXs]**, contra nenhuma resposta em 20s no Passo 0.
+
+Mas o timeout tem um limite. Com **60 pagamentos** de uma vez, a vitrine voltou a ficar lenta (**[X,XXs]**). A loja continua tentando chamar um serviço que **já sabemos** que está ruim, e cada tentativa ainda prende uma thread por 2s. Com 10 threads, isso dá no máximo 5 pagamentos por segundo, e o restante fica na fila, junto com quem só queria ver os produtos.
+
+**O timeout limita quanto tempo se perde em cada chamada, mas não evita as chamadas inúteis.** Parar de chamar um serviço que está falhando é o papel do **Circuit Breaker** (Passo 2).
