@@ -1,0 +1,26 @@
+server:
+  port: 8082
+
+spring:
+  application:
+    name: pagamento-service
+
+# Simulação de falhas (pode ser alterada em tempo de execução via PUT /chaos)
+chaos:
+  mode: ${CHAOS_MODE:NONE}      # NONE | LATENCY | TIMEOUT | ERROR | INTERMITTENT
+  latency-ms: 3000              # atraso usado no modo LATENCY (alta latência)
+  timeout-ms: 10000             # atraso usado no modo TIMEOUT
+  failure-rate: 50              # % de falhas no modo INTERMITTENT
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    br.com.ecommerce: INFO

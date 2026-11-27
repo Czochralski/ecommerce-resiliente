@@ -1,0 +1,33 @@
+server:
+  port: 8080
+  tomcat:
+    threads:
+      # Reduzido de propósito (o padrão é 200) para a falha em cascata aparecer
+      # com poucas requisições na demonstração do Passo 0.
+      max: 10
+
+spring:
+  application:
+    name: loja-bff
+
+# Endereços dos serviços que a loja chama
+servicos:
+  catalogo:
+    url: ${CATALOGO_URL:http://localhost:8081}
+  pagamento:
+    url: ${PAGAMENTO_URL:http://localhost:8082}
+  entrega:
+    url: ${ENTREGA_URL:http://localhost:8083}
+  # PASSO 1: aqui entram connect-timeout e read-timeout de cada serviço
+
+# PASSO 4: aqui entra o bloco "resilience4j:" com a configuração do Circuit Breaker
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+logging:
+  level:
+    br.com.ecommerce: INFO

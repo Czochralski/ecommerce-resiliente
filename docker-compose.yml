@@ -1,0 +1,33 @@
+name: resiliencia-passo-a-passo
+
+services:
+  catalogo-service:
+    build: ./catalogo-service
+    ports:
+      - "8081:8081"
+
+  pagamento-service:
+    build: ./pagamento-service
+    ports:
+      - "8082:8082"
+
+  entrega-service:
+    build: ./entrega-service
+    ports:
+      - "8083:8083"
+
+  loja-bff:
+    build: ./loja-bff
+    ports:
+      - "8080:8080"
+    environment:
+      CATALOGO_URL: http://catalogo-service:8081
+      PAGAMENTO_URL: http://pagamento-service:8082
+      ENTREGA_URL: http://entrega-service:8083
+    depends_on:
+      - catalogo-service
+      - pagamento-service
+      - entrega-service
+
+  # PASSO 5: aqui entram prometheus e grafana
+  # PASSO 7: aqui entra o APM (Grafana Tempo + OpenTelemetry)
