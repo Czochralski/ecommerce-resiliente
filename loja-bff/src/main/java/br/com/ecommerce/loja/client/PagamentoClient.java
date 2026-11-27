@@ -2,16 +2,27 @@ package br.com.ecommerce.loja.client;
 
 import br.com.ecommerce.loja.client.dto.PagamentoDto;
 import br.com.ecommerce.loja.client.dto.PagamentoRequestDto;
+import br.com.ecommerce.loja.common.MotivoFalha;
+import br.com.ecommerce.loja.common.Resultado;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+
 /**
- * Cliente HTTP do Serviço de Pagamento. PASSO 1: timeout (RestClientConfig). PASSO 2: Circuit Breaker.
+ * Cliente HTTP do Serviço de Pagamento.
+ * PASSO 1: timeout. PASSO 2: Circuit Breaker. PASSO 3: fallback que registra o pagamento como PENDENTE.
  */
+@Slf4j
 @Component
 @RequiredArgsConstructor
 public class PagamentoClient {
@@ -22,15 +33,44 @@ public class PagamentoClient {
     /** PASSO 2: nome do Circuit Breaker; liga esta classe ao bloco resilience4j.circuitbreaker.instances.pagamento do application.yml */
     public static final String CIRCUIT_BREAKER = "pagamento";
 
-    // PASSO 2: toda chamada passa pelo Circuit Breaker "pagamento". Com o circuito ABERTO,
-    // o método nem executa: o Resilience4j lança CallNotPermittedException na hora.
-    @CircuitBreaker(name = CIRCUIT_BREAKER)
-    public PagamentoDto processar(PagamentoRequestDto request) {
-        return restClient.post()
+    /** PASSO 3: pagamentos aceitos em contingência, à espera do serviço voltar (em produção seria uma fila). */
+    private final List<PagamentoDto> pendentes = new CopyOnWriteArrayList<>();
+
+    @CircuitBreaker(name = CIRCUIT_BREAKER, fallbackMethod = "processarFallback")
+    public Resultado<PagamentoDto> processar(PagamentoRequestDto request) {
+        PagamentoDto pagamento = restClient.post()
                 .uri("/pagamentos")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(request)
                 .retrieve()
                 .body(PagamentoDto.class);
+        return Resultado.sucesso(pagamento);
+    }
+
+    public List<PagamentoDto> pendentes() {
+        return List.copyOf(pendentes);
+    }
+
+    // ------------------------------------------------------------------ PASSO 3: fallback
+    // Nunca aprovamos um pagamento sem o banco: o pedido NÃO se perde, fica PENDENTE para reprocessar.
+
+    public Resultado<PagamentoDto> processarFallback(PagamentoRequestDto request, Throwable causa) {
+        if (causa instanceof HttpClientErrorException erroDoCliente) {
+            throw erroDoCliente; // dados inválidos: não é falha do serviço
+        }
+        PagamentoDto pendente = PagamentoDto.builder()
+                .transacaoId("PENDENTE-" + UUID.randomUUID())
+                .pedidoId(request.getPedidoId())
+                .valor(request.getValor())
+                .metodo(request.getMetodo())
+                .status("PENDENTE")
+                .mensagem("Pagamento recebido; será processado assim que o serviço normalizar")
+                .processadoEm(Instant.now())
+                .build();
+        pendentes.add(pendente);
+        log.warn("[fallback pagamento] pedido {} ficou PENDENTE ({} na fila). Motivo: {}",
+                request.getPedidoId(), pendentes.size(), MotivoFalha.descrever(causa));
+        return Resultado.contingencia(pendente,
+                "Serviço de pagamento indisponível (" + MotivoFalha.descrever(causa) + "): pagamento registrado como PENDENTE");
     }
 }

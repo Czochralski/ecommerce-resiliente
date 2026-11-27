@@ -19,7 +19,7 @@ Os três serviços sofrem com lentidão e indisponibilidade parcial, afetando a 
 | 0 | Sistema sem proteção | Mostra o problema: falha em cascata | [`sem-protecao`](https://github.com/Czochralski/ecommerce-resiliente/tree/sem-protecao) | ✅ |
 | 1 | Timeout | Threads presas para sempre esperando um serviço lento | [`timeout`](https://github.com/Czochralski/ecommerce-resiliente/tree/timeout) | ✅ |
 | 2 | Circuit Breaker com Resilience4j | Insistir num serviço que já está falhando | [`circuit-breaker`](https://github.com/Czochralski/ecommerce-resiliente/tree/circuit-breaker) | ✅ |
-| 3 | Fallback | Erro exposto ao usuário | `fallback` | ⏳ |
+| 3 | Fallback | Erro exposto ao usuário | [`fallback`](https://github.com/Czochralski/ecommerce-resiliente/tree/fallback) | ✅ |
 | 4 | Métricas com Prometheus e Grafana | Ver o circuito abrir e fechar em tempo real | `metricas` | ⏳ |
 | 5 | Retry e Bulkhead | Falhas rápidas e isolamento de threads | `retry-bulkhead` | ⏳ |
 | 6 | APM (OpenTelemetry + Grafana Tempo) | Ver o caminho de cada requisição entre os serviços | `apm` | ⏳ |
@@ -401,3 +401,194 @@ O Circuit Breaker cumpriu o requisito do desafio nos três cenários: **abriu ap
 **O que ainda falta:** com o circuito aberto, o usuário recebe **503**. A loja está protegida, mas a experiência do usuário ainda não: a vitrine fica sem produtos e o pagamento é recusado. Entregar uma resposta alternativa útil em vez do erro é o papel do **Fallback** (Passo 3).
 
 Este passo também corrigiu o 500 do Passo 1 (ver *Correção do Passo 1* acima): o timeout agora responde **504**.
+
+---
+
+## Passo 3: Fallback
+
+**Problema do Passo 2:** com o circuito aberto, a loja fica protegida, mas o usuário recebe **503**: a vitrine fica vazia, o frete não é calculado e o pagamento é recusado.
+
+**Solução:** um **fallback** (resposta de contingência) para cada serviço. Quando a chamada falha, ou nem é feita porque o circuito está aberto, o Resilience4j chama um método alternativo que devolve algo útil em vez do erro.
+
+| Serviço | Fallback | Por que faz sentido para o negócio |
+|---|---|---|
+| Catálogo | Produtos do **cache local**, alimentado a cada resposta boa | Catálogo muda pouco: uma vitrine um pouco desatualizada é melhor que uma vitrine vazia |
+| Pagamento | Pagamento registrado como **PENDENTE** numa fila | O pedido não se perde, e nunca se aprova um pagamento sem o banco |
+| Entrega | Frete pela **tabela de contingência** (R$ 34,90 + R$ 3,00/kg, 12 dias) | Uma estimativa conservadora permite fechar a compra |
+
+### Arquivos alterados (`loja-bff`)
+
+| Arquivo | O que mudou |
+|---|---|
+| `client/CatalogoClient`, `PagamentoClient`, `EntregaClient` | `fallbackMethod` no `@CircuitBreaker` + os métodos de fallback; cache (catálogo) e fila de pendentes (pagamento) |
+| `common/Resultado.java` (novo) | o que os clients devolvem: os dados + se vieram do fallback + mensagem |
+| `common/RespostaApi.java` (novo) | envelope das respostas da loja: dados, `fallback`, `mensagem` e estado do circuito |
+| `common/MotivoFalha.java` (novo) | descreve em texto por que o fallback foi acionado |
+| `common/ServicoIndisponivelException.java` (novo) | quando nem o fallback consegue responder (produto fora do cache) |
+| `controller/LojaController.java` | respostas em `RespostaApi` + `GET /api/loja/pagamentos/pendentes` |
+| `service/CheckoutService.java` e `dto/CheckoutResponse.java` | pedido em **modo degradado** (`modoDegradado`, `avisos`) quando alguma parte veio do fallback |
+| `controller/ApiExceptionHandler.java` | 4xx relançado pelo fallback mantém o status (ex.: 404); sem contingência possível → 503 |
+
+### Onde fica cada coisa
+
+**1. A ligação: `fallbackMethod` na anotação**
+
+```java
+@CircuitBreaker(name = CIRCUIT_BREAKER, fallbackMethod = "processarFallback")
+public Resultado<PagamentoDto> processar(PagamentoRequestDto request) { ... }
+```
+
+**2. O fallback: mesma assinatura + `Throwable`**
+
+```java
+public Resultado<PagamentoDto> processarFallback(PagamentoRequestDto request, Throwable causa) {
+    if (causa instanceof HttpClientErrorException erroDoCliente) {
+        throw erroDoCliente;   // 4xx é erro de quem chamou: não vira contingência
+    }
+    PagamentoDto pendente = ...status("PENDENTE")...;
+    pendentes.add(pendente);
+    return Resultado.contingencia(pendente, "Serviço de pagamento indisponível (...): pagamento registrado como PENDENTE");
+}
+```
+
+Regras do Resilience4j para o fallback:
+
+- os **mesmos parâmetros** do método original, mais um `Throwable` no final, e o **mesmo tipo de retorno**;
+- ele é chamado em **qualquer** exceção: na falha da chamada (timeout, 5xx) e também com o circuito aberto (`CallNotPermittedException`);
+- inclusive nas exceções do `ignore-exceptions`. Por isso o fallback **relança os 4xx**: um produto inexistente tem que continuar sendo 404, não um produto do cache.
+
+**3. A resposta: o usuário vê que é contingência**
+
+```json
+{
+  "circuitBreaker": "pagamento",
+  "estadoCircuitBreaker": "OPEN",
+  "fallback": true,
+  "mensagem": "Serviço de pagamento indisponível (circuito ABERTO, a chamada nem foi feita): pagamento registrado como PENDENTE",
+  "dados": { "transacaoId": "PENDENTE-...", "status": "PENDENTE", "...": "..." }
+}
+```
+
+### Teste
+
+Este teste roda na tag `fallback`:
+
+```bash
+git checkout fallback
+docker compose up -d --build
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo3.ps1 pagamento
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo3.ps1 entrega
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo3.ps1 catalogo
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo3.ps1 checkout
+```
+
+| Cenário | O que demonstra |
+|---|---|
+| `pagamento` | Os 504/503 do Passo 2 viram **200 com pagamento PENDENTE**; a fila de pendentes guarda os pedidos |
+| `entrega` | Toda chamada responde 200: frete real quando o serviço responde, estimado quando falha |
+| `catalogo` | Com o circuito aberto, a vitrine vem do **cache**, instantânea, em vez do 503 |
+| `checkout` | Com Pagamento e Entrega com problema ao mesmo tempo, o pedido é aceito em **modo degradado** |
+
+### Resultado obtido
+
+**Cenário `pagamento` (timeout):**
+
+```
+1) Tudo normal
+  #1   HTTP 200 em  0,30s | circuito CLOSED    | fallback=false | status=APROVADO transacao=TX-3a9d0f57-2d10-4
+  #2   HTTP 200 em  0,10s | circuito CLOSED    | fallback=false | status=APROVADO transacao=TX-1848e478-d304-4
+
+2) Pagamento trava por 60s
+  #3   HTTP 200 em  2,02s | circuito CLOSED    | fallback=true  | status=PENDENTE transacao=PENDENTE-483544f9-
+  #4   HTTP 200 em  2,02s | circuito CLOSED    | fallback=true  | status=PENDENTE transacao=PENDENTE-e1df1c25-
+  #5   HTTP 200 em  2,02s | circuito CLOSED    | fallback=true  | status=PENDENTE transacao=PENDENTE-2a0e7375-
+  #6   HTTP 200 em  2,01s | circuito CLOSED    | fallback=true  | status=PENDENTE transacao=PENDENTE-b60957c6-
+  #7   HTTP 200 em  2,02s | circuito OPEN      | fallback=true  | status=PENDENTE transacao=PENDENTE-0a1172fe-
+  #8   HTTP 200 em  0,01s | circuito OPEN      | fallback=true  | status=PENDENTE transacao=PENDENTE-f4c373e8-
+  #9   HTTP 200 em  0,05s | circuito OPEN      | fallback=true  | status=PENDENTE transacao=PENDENTE-9ffa8a40-
+
+3) Fila de pendentes (GET /api/loja/pagamentos/pendentes): 7 pagamento(s) novo(s), nenhum pedido perdido
+
+4) Pagamento recuperado
+  #10  HTTP 200 em  0,12s | circuito HALF_OPEN | fallback=false | status=APROVADO transacao=TX-0f02fc49-58bf-4
+  #11  HTTP 200 em  0,12s | circuito HALF_OPEN | fallback=false | status=APROVADO transacao=TX-535c41a4-df52-4
+  #12  HTTP 200 em  0,12s | circuito CLOSED    | fallback=false | status=APROVADO transacao=TX-67a4b7fd-d2d8-4
+  #13  HTTP 200 em  0,13s | circuito CLOSED    | fallback=false | status=APROVADO transacao=TX-22ac4530-6c80-4
+```
+
+**Cenário `entrega` (intermitente, 50% de erro):**
+
+```
+20 cálculos de frete, um a cada 0,5s:
+  #1   HTTP 200 em  0,04s | circuito CLOSED    | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+  #2   HTTP 200 em  0,02s | circuito CLOSED    | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+  #3   HTTP 200 em  0,02s | circuito CLOSED    | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+  #4   HTTP 200 em  0,02s | circuito CLOSED    | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+  #5   HTTP 200 em  0,02s | circuito OPEN      | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+  #6   HTTP 200 em  0,01s | circuito OPEN      | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+  ...  (#7 a #20 iguais: circuito OPEN, frete da tabela de contingência)
+
+Ainda instável: se o circuito abriu, após 10s o HALF_OPEN testa o serviço com 3 chamadas
+  #21  HTTP 200 em  0,02s | circuito HALF_OPEN | fallback=false | frete R$ 37.90 em 9 dias (Correios)
+  #22  HTTP 200 em  0,02s | circuito HALF_OPEN | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+  #23  HTTP 200 em  0,02s | circuito CLOSED    | fallback=false | frete R$ 37.90 em 9 dias (Correios)
+  #24  HTTP 200 em  0,02s | circuito CLOSED    | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+  #25  HTTP 200 em  0,02s | circuito CLOSED    | fallback=false | frete R$ 37.90 em 9 dias (Correios)
+  #26  HTTP 200 em  0,02s | circuito CLOSED    | fallback=true  | frete R$ 40.90 em 12 dias (Tabela de contingência)
+
+Entrega estabilizada
+  #27  HTTP 200 em  0,02s | circuito CLOSED    | fallback=false | frete R$ 37.90 em 9 dias (Correios)
+  ...  (#28 a #30 iguais)
+```
+
+**Cenário `catalogo` (alta latência, 3s):**
+
+```
+1) Tudo normal (esta resposta alimenta o cache da loja)
+  #1   HTTP 200 em  0,03s | circuito CLOSED    | fallback=false | 6 produto(s) na vitrine
+
+2) Catálogo passa a responder em 3s
+  #2   HTTP 200 em  3,02s | circuito CLOSED    | fallback=false | 6 produto(s) na vitrine
+  #3   HTTP 200 em  3,02s | circuito CLOSED    | fallback=false | 6 produto(s) na vitrine
+  #4   HTTP 200 em  3,02s | circuito CLOSED    | fallback=false | 6 produto(s) na vitrine
+  #5   HTTP 200 em  3,02s | circuito CLOSED    | fallback=false | 6 produto(s) na vitrine
+  #6   HTTP 200 em  3,02s | circuito OPEN      | fallback=false | 6 produto(s) na vitrine
+  #7   HTTP 200 em  0,01s | circuito OPEN      | fallback=true  | 6 produto(s) na vitrine
+  #8   HTTP 200 em  0,01s | circuito OPEN      | fallback=true  | 6 produto(s) na vitrine
+  #9   HTTP 200 em  0,01s | circuito OPEN      | fallback=true  | 6 produto(s) na vitrine
+
+3) Latência normalizada
+  #10  HTTP 200 em  0,02s | circuito HALF_OPEN | fallback=false | 6 produto(s) na vitrine
+  #11  HTTP 200 em  0,01s | circuito HALF_OPEN | fallback=false | 6 produto(s) na vitrine
+  #12  HTTP 200 em  0,02s | circuito CLOSED    | fallback=false | 6 produto(s) na vitrine
+  #13  HTTP 200 em  0,02s | circuito CLOSED    | fallback=false | 6 produto(s) na vitrine
+```
+
+**Cenário `checkout` (Pagamento travado + Entrega fora do ar):**
+
+```
+1) Checkout normal
+   pedido PED-737FF33D: status=CONFIRMADO modoDegradado=False total=R$ 633,55
+
+2) Pagamento travado e Entrega fora do ar
+   pedido PED-3F96BEB0 em 2,02s: status=AGUARDANDO_PAGAMENTO modoDegradado=True total=R$ 635,70
+   avisos:
+     - Serviço de entrega instável (o serviço respondeu HTTP 503): frete e prazo estimados pela tabela de contingência
+     - Serviço de pagamento indisponível (o serviço não respondeu (timeout ou fora do ar)): pagamento registrado como PENDENTE
+```
+
+### Conclusão
+
+Com o fallback, **nenhuma chamada devolveu erro ao usuário** nos quatro cenários: todas responderam HTTP 200, com o campo `fallback` indicando quando a resposta veio da contingência.
+
+- **Pagamento com timeout:** os 504/503 do Passo 2 viraram pagamentos **PENDENTE**. Os 7 pedidos feitos durante a falha foram para a fila de pendentes: nenhum se perdeu, e nenhum foi aprovado sem o banco. O Circuit Breaker continua trabalhando junto: as 5 primeiras chamadas ainda esperaram o timeout (~2s), mas depois que o circuito abriu o fallback respondeu em **0,01s**.
+- **Entrega intermitente:** o usuário sempre recebeu um frete. Com o circuito fechado, as respostas alternaram entre o frete real (R$ 37,90 em 9 dias, Correios) e o estimado (R$ 40,90 em 12 dias, tabela de contingência), conforme o serviço respondia ou falhava (#23 a #26). Um detalhe: no HALF_OPEN, 2 dos 3 testes passaram (#21 e #23) e o circuito **fechou** mesmo com uma falha (#22). Com o limiar de 100%, ele só reabre se os 3 testes falharem.
+- **Catálogo com alta latência:** enquanto o serviço estava só lento, a vitrine veio dele (`fallback=false`, 3s). Quando o circuito abriu, ela passou a vir do **cache, com os 6 produtos, em 0,01s**, em vez do 503 do Passo 2.
+- **Checkout:** com dois serviços com problema **ao mesmo tempo**, o pedido foi aceito em 2,02s em **modo degradado** (`AGUARDANDO_PAGAMENTO`), com dois avisos claros. O total subiu de R$ 633,55 para R$ 635,70 porque o frete de contingência é propositalmente conservador.
+
+O fallback é uma **decisão de negócio**: cada serviço tem uma contingência que faz sentido para ele (cache, pendência, estimativa), e o usuário é informado quando a resposta não é a definitiva.
+
+**O que ainda falta:** tudo isso só é visível pelo terminal e pelos logs. Ninguém da equipe saberia que o pagamento ficou 10 minutos em contingência. Monitorar os circuitos e os fallbacks em tempo real é o papel das **métricas com Prometheus e Grafana** (Passo 4).

@@ -1,11 +1,13 @@
 package br.com.ecommerce.loja.controller;
 
+import br.com.ecommerce.loja.common.ServicoIndisponivelException;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClientException;
@@ -32,7 +34,7 @@ public class ApiExceptionHandler {
     /**
      * PASSO 2 - Circuito ABERTO: a chamada nem foi feita.
      * Resposta imediata (milissegundos), sem esperar o timeout do serviço doente.
-     * No PASSO 3 isto vira um fallback, e o usuário deixa de ver o erro.
+     * PASSO 3: com o fallback, este handler só é usado se um método SEM fallback for bloqueado.
      */
     @ExceptionHandler(CallNotPermittedException.class)
     public ProblemDetail circuitoAberto(CallNotPermittedException e) {
@@ -47,6 +49,23 @@ public class ApiExceptionHandler {
     public ProblemDetail erroNoServico(HttpServerErrorException e) {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY, e.getResponseBodyAsString());
         problem.setTitle("O serviço de destino falhou");
+        return problem;
+    }
+
+    /** PASSO 3 - Erro 4xx do serviço (ex.: produto inexistente), relançado pelo fallback: repassa o mesmo status. */
+    @ExceptionHandler(HttpClientErrorException.class)
+    public ProblemDetail erroDoCliente(HttpClientErrorException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(e.getStatusCode(), e.getResponseBodyAsString());
+        problem.setTitle("Requisição recusada pelo serviço de destino");
+        return problem;
+    }
+
+    /** PASSO 3 - O serviço está fora e o fallback também não tem como responder (produto fora do cache). */
+    @ExceptionHandler(ServicoIndisponivelException.class)
+    public ProblemDetail semContingencia(ServicoIndisponivelException e) {
+        log.warn("Sem contingência possível: {}", e.getMessage());
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage());
+        problem.setTitle("Serviço indisponível");
         return problem;
     }
 
