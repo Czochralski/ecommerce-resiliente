@@ -73,6 +73,13 @@ A `loja-bff` chama os três serviços sem timeout e sem nenhum outro padrão. Pa
 
 ### Teste
 
+Este teste roda na tag `sem-protecao`:
+
+```bash
+git checkout sem-protecao
+docker compose up -d --build
+```
+
 ```bash
 ./scripts/demo-passo0.sh
 ```
@@ -118,7 +125,7 @@ A vitrine passou de 0,26s para **nenhuma resposta em 20s**, mesmo sem depender d
 | `src/main/resources/application.yml` | `connect-timeout` e `read-timeout` em cada serviço (pagamento e entrega: 2s; catálogo: 5s) |
 | `config/ServicosProperties.java` | campos `connectTimeout` e `readTimeout` (`Duration`), que recebem os valores do YAML |
 | `config/RestClientConfig.java` | método `criar(...)`: aplica os timeouts na `SimpleClientHttpRequestFactory` de cada `RestClient` |
-| `controller/ApiExceptionHandler.java` (novo) | timeout vira **HTTP 504**; erro 5xx do serviço vira **502**; 4xx é repassado |
+| `controller/ApiExceptionHandler.java` (novo) | timeout (`ResourceAccessException`) vira **HTTP 504**, em vez do 500 genérico |
 
 O caminho do valor: `application.yml` (`read-timeout: 2s`) → `ServicosProperties` (`readTimeout`) → `RestClientConfig.criar()` → `factory.setReadTimeout(...)`.
 
@@ -127,10 +134,16 @@ O caminho do valor: `application.yml` (`read-timeout: 2s`) → `ServicosProperti
 
 ### Teste
 
+Este teste roda na tag `timeout`:
+
+```bash
+git checkout timeout
+docker compose up -d --build
+```
+
 O `demo-passo1` repete o ataque do Passo 0 e acrescenta duas verificações: um pagamento isolado com o serviço travado e um ataque maior, com 60 pagamentos.
 
 ```bash
-docker compose up -d --build loja-bff
 ./scripts/demo-passo1.sh
 ```
 ```powershell
@@ -139,6 +152,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo1.ps1
 
 ### Resultado obtido
 
+```
 1) Tudo normal
    GET  /api/loja/produtos                       HTTP 200 em 0,16s
    POST /api/loja/pagamentos                     HTTP 200 em 0,17s
@@ -159,13 +173,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo1.ps1
 
 5) Voltando ao normal
    POST /api/loja/pagamentos                     HTTP 200 em 0,08s
+```
 
 ### Conclusão
 
-O timeout resolveu o problema do Passo 0. Com o Pagamento travado por 60s, cada pagamento passou a falhar em **[~2s]** com HTTP **504**, em vez de esperar o serviço indefinidamente. Assim, a thread da loja fica presa no máximo 2s e volta a atender outras requisições.
+O timeout resolveu o problema do Passo 0. Com o Pagamento travado por 60s, cada pagamento passou a falhar em **~2s** (2,03s no teste), em vez de esperar o serviço indefinidamente. Assim, a thread da loja fica presa no máximo 2s e volta a atender outras requisições.
 
-Com isso, o mesmo ataque do Passo 0 (12 pagamentos ao mesmo tempo) **não derrubou mais a vitrine**: ela respondeu em **[X,XXs]**, contra nenhuma resposta em 20s no Passo 0.
+Com isso, o mesmo ataque do Passo 0 (12 pagamentos ao mesmo tempo) **não derrubou mais a vitrine**: ela respondeu em **0,02s**, contra nenhuma resposta em 20s no Passo 0.
 
-Mas o timeout tem um limite. Com **60 pagamentos** de uma vez, a vitrine voltou a ficar lenta (**[X,XXs]**). A loja continua tentando chamar um serviço que **já sabemos** que está ruim, e cada tentativa ainda prende uma thread por 2s. Com 10 threads, isso dá no máximo 5 pagamentos por segundo, e o restante fica na fila, junto com quem só queria ver os produtos.
+Mas o timeout tem um limite. Com **60 pagamentos** de uma vez, a vitrine voltou a ficar lenta: **11,52s**, quase 600 vezes mais que os 0,02s anteriores. A loja continua tentando chamar um serviço que **já sabemos** que está ruim, e cada tentativa ainda prende uma thread por 2s. Com 10 threads, isso dá no máximo 5 pagamentos por segundo: os 60 pagamentos levam cerca de 12s para serem processados (60 ÷ 5), e quem só queria ver os produtos espera na mesma fila.
 
 **O timeout limita quanto tempo se perde em cada chamada, mas não evita as chamadas inúteis.** Parar de chamar um serviço que está falhando é o papel do **Circuit Breaker** (Passo 2).

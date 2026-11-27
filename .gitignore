@@ -13,3 +13,6 @@ target/
 # SO
 .DS_Store
 Thumbs.db
+
+# Arquivos gerados pelo app do Claude
+Claude outputs/
