@@ -25,12 +25,53 @@ servicos:
     connect-timeout: 1s
     read-timeout: 2s
 
+# ---------------------------------------------------------------------------
+# PASSO 2 - Circuit Breaker (Resilience4j)
+#
+# Requisito: "abrir após 5 falhas consecutivas e ficar 10s aberto".
+#   - janela por CONTAGEM das últimas 5 chamadas
+#   - só avalia com 5 chamadas na janela
+#   - limiar de 100%: só abre se as 5 falharem = 5 falhas consecutivas
+#   - 10s em OPEN, depois HALF_OPEN com 3 chamadas de teste
+# ---------------------------------------------------------------------------
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:                                   # configuração base, herdada pelas instâncias
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 5
+        minimum-number-of-calls: 5
+        failure-rate-threshold: 100
+        wait-duration-in-open-state: 10s
+        automatic-transition-from-open-to-half-open-enabled: true
+        permitted-number-of-calls-in-half-open-state: 3
+        register-health-indicator: true
+        # 4xx é erro de quem chamou (produto inexistente, CEP inválido): não conta como falha
+        ignore-exceptions:
+          - org.springframework.web.client.HttpClientErrorException
+    instances:                                   # um Circuit Breaker por serviço; o nome liga ao @CircuitBreaker(name=...)
+      catalogo:
+        base-config: default
+        # alta latência: chamada acima de 2s é "lenta"; 5 lentas seguidas também abrem o circuito
+        slow-call-duration-threshold: 2s
+        slow-call-rate-threshold: 100
+      pagamento:
+        base-config: default
+      entrega:
+        base-config: default
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # PASSO 2: circuitbreakers e circuitbreakerevents mostram o estado e o histórico de cada circuito
+        include: health,info,circuitbreakers,circuitbreakerevents
+  endpoint:
+    health:
+      show-details: always
+  health:
+    circuitbreakers:
+      enabled: true
 
 logging:
   level:

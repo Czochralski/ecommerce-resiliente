@@ -18,7 +18,7 @@ Os três serviços sofrem com lentidão e indisponibilidade parcial, afetando a 
 |---|---|---|---|---|
 | 0 | Sistema sem proteção | Mostra o problema: falha em cascata | [`sem-protecao`](https://github.com/Czochralski/ecommerce-resiliente/tree/sem-protecao) | ✅ |
 | 1 | Timeout | Threads presas para sempre esperando um serviço lento | [`timeout`](https://github.com/Czochralski/ecommerce-resiliente/tree/timeout) | ✅ |
-| 2 | Circuit Breaker com Resilience4j | Insistir num serviço que já está falhando | `circuit-breaker` | ⏳ |
+| 2 | Circuit Breaker com Resilience4j | Insistir num serviço que já está falhando | [`circuit-breaker`](https://github.com/Czochralski/ecommerce-resiliente/tree/circuit-breaker) | ✅ |
 | 3 | Fallback | Erro exposto ao usuário | `fallback` | ⏳ |
 | 4 | Métricas com Prometheus e Grafana | Ver o circuito abrir e fechar em tempo real | `metricas` | ⏳ |
 | 5 | Retry e Bulkhead | Falhas rápidas e isolamento de threads | `retry-bulkhead` | ⏳ |
@@ -184,3 +184,220 @@ Com isso, o mesmo ataque do Passo 0 (12 pagamentos ao mesmo tempo) **não derrub
 Mas o timeout tem um limite. Com **60 pagamentos** de uma vez, a vitrine voltou a ficar lenta: **11,52s**, quase 600 vezes mais que os 0,02s anteriores. A loja continua tentando chamar um serviço que **já sabemos** que está ruim, e cada tentativa ainda prende uma thread por 2s. Com 10 threads, isso dá no máximo 5 pagamentos por segundo: os 60 pagamentos levam cerca de 12s para serem processados (60 ÷ 5), e quem só queria ver os produtos espera na mesma fila.
 
 **O timeout limita quanto tempo se perde em cada chamada, mas não evita as chamadas inúteis.** Parar de chamar um serviço que está falhando é o papel do **Circuit Breaker** (Passo 2).
+
+---
+
+## Passo 2: Circuit Breaker com Resilience4j
+
+**Problema do Passo 1:** mesmo com timeout, a loja continua chamando um serviço que está falhando, e cada tentativa custa 2s de thread presa.
+
+**Solução:** o Circuit Breaker observa as chamadas recentes. Depois de **5 falhas seguidas** ele **abre** e, por **10 segundos**, recusa as chamadas na hora, sem tocar no serviço. Depois ele vai para **HALF_OPEN**, deixa passar 3 chamadas de teste e decide se fecha (serviço recuperado) ou reabre.
+
+```
+CLOSED --(5 falhas seguidas)--> OPEN --(10s)--> HALF_OPEN --(3 testes OK)--> CLOSED
+                                  ^                 |
+                                  +--(teste falhou)-+
+```
+
+### Arquivos alterados (`loja-bff`)
+
+| Arquivo | O que mudou |
+|---|---|
+| `pom.xml` | dependências `resilience4j-spring-boot3` e `spring-boot-starter-aop` |
+| `src/main/resources/application.yml` | bloco `resilience4j.circuitbreaker` (as regras) + endpoints do Actuator |
+| `client/CatalogoClient`, `PagamentoClient`, `EntregaClient` | anotação `@CircuitBreaker(name = "...")` nos métodos que chamam o serviço |
+| `controller/ApiExceptionHandler.java` | circuito aberto (`CallNotPermittedException`) vira **503**; erro 5xx do serviço vira **502**; outras falhas de chamada (`RestClientException`) viram **504** se a causa for de rede, senão **502** |
+| `config/RestClientConfig.java` | **correção do Passo 1:** `SimpleClientHttpRequestFactory` trocada por `JdkClientHttpRequestFactory` (ver abaixo) |
+| `config/CircuitBreakerEventLogger.java` (novo) | escreve no log cada transição de estado |
+
+### Onde fica cada coisa
+
+**1. As regras: `application.yml`**
+
+```yaml
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        sliding-window-type: COUNT_BASED     # janela = últimas N chamadas
+        sliding-window-size: 5               # N = 5
+        minimum-number-of-calls: 5           # só avalia com 5 chamadas na janela
+        failure-rate-threshold: 100          # abre só com 100% de falha = 5 falhas seguidas
+        wait-duration-in-open-state: 10s     # 10s aberto
+        automatic-transition-from-open-to-half-open-enabled: true
+        permitted-number-of-calls-in-half-open-state: 3
+        ignore-exceptions:
+          - org.springframework.web.client.HttpClientErrorException   # 4xx não é falha do serviço
+    instances:
+      catalogo:
+        base-config: default
+        slow-call-duration-threshold: 2s     # acima de 2s = chamada lenta
+        slow-call-rate-threshold: 100        # 5 lentas seguidas também abrem
+      pagamento:
+        base-config: default
+      entrega:
+        base-config: default
+```
+
+Janela de 5 com limiar de 100% significa que o circuito só abre quando **todas** as 5 últimas chamadas falharam: um sucesso no meio derruba a taxa para 80%. Na prática, isso é "5 falhas consecutivas".
+
+**2. A ligação: a anotação no client**
+
+```java
+@CircuitBreaker(name = "pagamento")
+public PagamentoDto processar(PagamentoRequestDto request) { ... }
+```
+
+O `name` liga o método à instância `resilience4j.circuitbreaker.instances.pagamento` do YAML. A anotação funciona por **AOP**: o Spring cria um proxy em volta do client, e o proxy consulta o Circuit Breaker antes de deixar o método executar. Com o circuito aberto, o método nem roda e o Resilience4j lança `CallNotPermittedException`.
+
+**3. O que o usuário recebe: `ApiExceptionHandler`**
+
+| Situação | Exceção | Resposta | Tempo |
+|---|---|---|---|
+| Serviço lento além do timeout | `ResourceAccessException` | 504 | ~2s |
+| Serviço respondeu 5xx | `HttpServerErrorException` | 502 | rápido |
+| **Circuito aberto** | `CallNotPermittedException` | **503** | **milissegundos** |
+
+**4. Onde ver o estado**
+
+- `GET http://localhost:8080/actuator/circuitbreakers`: estado e taxas de cada circuito;
+- `GET http://localhost:8080/actuator/circuitbreakerevents`: histórico de eventos;
+- log da loja (`docker compose logs -f loja-bff`): linhas `TRANSIÇÃO DE ESTADO: CLOSED_TO_OPEN`.
+
+### Correção do Passo 1: timeout respondendo 500
+
+Nos testes dos Passos 1 e 2, o pagamento com timeout respondia **HTTP 500**, e não 504. O timeout funcionava (a loja desistia em ~2s), mas a exceção não era a esperada.
+
+**Causa:** a `SimpleClientHttpRequestFactory` usa o `HttpURLConnection`. Numa requisição **com corpo** (o `POST /pagamentos`), ela envia o corpo e só espera a resposta depois, quando o `RestClient` vai ler o status. O timeout estourava nessa leitura e chegava como uma `RestClientException` genérica, não como `ResourceAccessException`. Como nenhum handler tratava essa exceção, o resultado era 500. Nos `GET` (catálogo, frete) isso não acontecia.
+
+**Correção:**
+- `RestClientConfig` passou a usar a `JdkClientHttpRequestFactory` (o `HttpClient` do próprio Java), em que o timeout sempre chega como `ResourceAccessException` → **504**;
+- o `ApiExceptionHandler` ganhou um handler de segurança para `RestClientException`: se a causa for de rede, responde 504.
+
+O Circuit Breaker não foi afetado: ele conta qualquer exceção como falha, então abriu corretamente mesmo com o 500.
+
+### Teste
+
+Este teste roda na tag `circuit-breaker`:
+
+```bash
+git checkout circuit-breaker
+docker compose up -d --build
+```
+
+Um cenário para cada simulação pedida no desafio:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo2.ps1 pagamento
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo2.ps1 entrega
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-passo2.ps1 catalogo
+```
+
+| Cenário | Simulação | O que demonstra |
+|---|---|---|
+| `pagamento` | Pagamento com timeout (trava 60s) | 5 timeouts abrem o circuito; depois as respostas caem para milissegundos; HALF_OPEN reabre com o serviço ainda ruim e fecha quando ele se recupera |
+| `entrega` | Entrega intermitente (70% de erro) | Falhas soltas não abrem; só 5 falhas seguidas |
+| `catalogo` | Catálogo com alta latência (3s) | 5 chamadas **lentas** (sem erro nenhum) também abrem o circuito |
+
+### Resultado obtido
+
+**Cenário `pagamento` (timeout):**
+
+```
+1) Tudo normal
+  #1   HTTP 200 em  0,21s | circuito CLOSED    | ok
+  #2   HTTP 200 em  0,16s | circuito CLOSED    | ok
+
+2) Pagamento trava por 60s (a loja desiste em 2s pelo timeout do Passo 1)
+  #3   HTTP 504 em  2,06s | circuito CLOSED    | timeout: esperou e desistiu
+  #4   HTTP 504 em  2,05s | circuito CLOSED    | timeout: esperou e desistiu
+  #5   HTTP 504 em  2,05s | circuito CLOSED    | timeout: esperou e desistiu
+  #6   HTTP 504 em  2,05s | circuito CLOSED    | timeout: esperou e desistiu
+  #7   HTTP 504 em  2,05s | circuito OPEN      | timeout: esperou e desistiu
+  #8   HTTP 503 em  0,04s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+  #9   HTTP 503 em  0,04s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+  #10  HTTP 503 em  0,04s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+
+3) O ataque que travou a loja no Passo 1: 60 pagamentos de uma vez, com o circuito ABERTO
+  vitr HTTP 200 em  0,05s | circuito CLOSED    | ok
+
+4) Após 10s o circuito vai para HALF_OPEN e deixa passar 3 chamadas de teste
+   estado agora: HALF_OPEN
+  #11  HTTP 504 em  2,05s | circuito HALF_OPEN | timeout: esperou e desistiu
+  #12  HTTP 504 em  2,05s | circuito HALF_OPEN | timeout: esperou e desistiu
+  #13  HTTP 504 em  2,05s | circuito OPEN      | timeout: esperou e desistiu
+  #14  HTTP 503 em  0,05s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+
+5) Pagamento recuperado
+  #15  HTTP 200 em  0,19s | circuito HALF_OPEN | ok
+  #16  HTTP 200 em  0,15s | circuito HALF_OPEN | ok
+  #17  HTTP 200 em  0,12s | circuito CLOSED    | ok
+  #18  HTTP 200 em  0,11s | circuito CLOSED    | ok
+```
+
+**Cenário `entrega` (intermitente, 70% de erro):**
+
+```
+30 cálculos de frete, um a cada 0,5s:
+  #1   HTTP 502 em  0,04s | circuito CLOSED    | o serviço respondeu com erro
+  #2   HTTP 502 em  0,01s | circuito CLOSED    | o serviço respondeu com erro
+  #3   HTTP 502 em  0,01s | circuito CLOSED    | o serviço respondeu com erro
+  #4   HTTP 200 em  0,03s | circuito CLOSED    | ok
+  #5   HTTP 200 em  0,01s | circuito CLOSED    | ok
+  #6   HTTP 200 em  0,01s | circuito CLOSED    | ok
+  #7   HTTP 502 em  0,01s | circuito CLOSED    | o serviço respondeu com erro
+  #8   HTTP 502 em  0,01s | circuito CLOSED    | o serviço respondeu com erro
+  #9   HTTP 502 em  0,01s | circuito CLOSED    | o serviço respondeu com erro
+  #10  HTTP 502 em  0,01s | circuito CLOSED    | o serviço respondeu com erro
+  #11  HTTP 502 em  0,01s | circuito OPEN      | o serviço respondeu com erro
+  #12  HTTP 503 em  0,00s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+  ...  (#13 a #30 iguais: 503 em ~0,00s, circuito OPEN)
+
+Ainda instável: após 10s aberto, o HALF_OPEN testa o serviço com 3 chamadas
+  #31  HTTP 502 em  0,01s | circuito HALF_OPEN | o serviço respondeu com erro
+  #32  HTTP 502 em  0,01s | circuito HALF_OPEN | o serviço respondeu com erro
+  #33  HTTP 502 em  0,01s | circuito OPEN      | o serviço respondeu com erro
+  #34  HTTP 503 em  0,00s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+  ...  (#35 a #38 iguais)
+
+Entrega estabilizada
+  #39  HTTP 200 em  0,01s | circuito HALF_OPEN | ok
+  #40  HTTP 200 em  0,01s | circuito HALF_OPEN | ok
+  #41  HTTP 200 em  0,01s | circuito CLOSED    | ok
+  #42  HTTP 200 em  0,01s | circuito CLOSED    | ok
+```
+
+**Cenário `catalogo` (alta latência, 3s):**
+
+```
+1) Tudo normal
+  #1   HTTP 200 em  0,02s | circuito CLOSED    | ok
+
+2) Catálogo passa a responder em 3s (o limite de chamada LENTA é 2s)
+  #2   HTTP 200 em  3,01s | circuito CLOSED    | ok
+  #3   HTTP 200 em  3,02s | circuito CLOSED    | ok
+  #4   HTTP 200 em  3,02s | circuito CLOSED    | ok
+  #5   HTTP 200 em  3,02s | circuito CLOSED    | ok
+  #6   HTTP 200 em  3,01s | circuito OPEN      | ok
+  #7   HTTP 503 em  0,01s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+  #8   HTTP 503 em  0,00s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+  #9   HTTP 503 em  0,00s | circuito OPEN      | circuito ABERTO: nem chamou o serviço
+
+3) Latência normalizada
+  #10  HTTP 200 em  0,01s | circuito HALF_OPEN | ok
+  #11  HTTP 200 em  0,01s | circuito HALF_OPEN | ok
+  #12  HTTP 200 em  0,01s | circuito CLOSED    | ok
+  #13  HTTP 200 em  0,01s | circuito CLOSED    | ok
+```
+
+### Conclusão
+
+O Circuit Breaker cumpriu o requisito do desafio nos três cenários: **abriu após 5 falhas consecutivas e ficou 10s aberto antes de testar o serviço de novo**.
+
+- **Pagamento com timeout:** as 5 primeiras falhas custaram ~2,05s cada (504). Na 5ª (#7) o circuito abriu e, a partir daí, as respostas caíram para **0,04s** (503), porque a loja deixou de chamar o Pagamento. O ataque de 60 pagamentos, que no Passo 1 deixou a vitrine em **11,52s**, agora a deixou em **0,05s**: as chamadas são recusadas na hora e não prendem threads. O ciclo completo apareceu: em HALF_OPEN, com o serviço ainda travado, os 3 testes falharam e o circuito **reabriu** (#13); com o serviço recuperado, os 3 testes passaram e ele **fechou** (#17).
+- **Entrega intermitente:** falhas soltas não abriram o circuito. As 3 falhas de #1 a #3 foram interrompidas pelo sucesso em #4. Só a sequência de **5 falhas seguidas** (#7 a #11) abriu. No HALF_OPEN, a entrega ainda instável falhou nos 3 testes e o circuito reabriu; depois de estabilizada, fechou.
+- **Catálogo com alta latência:** nenhuma chamada falhou, todas responderam 200, mas em ~3s. Mesmo assim, 5 chamadas **lentas** seguidas (acima de 2s) abriram o circuito. O Circuit Breaker protege contra lentidão, não só contra erro.
+
+**O que ainda falta:** com o circuito aberto, o usuário recebe **503**. A loja está protegida, mas a experiência do usuário ainda não: a vitrine fica sem produtos e o pagamento é recusado. Entregar uma resposta alternativa útil em vez do erro é o papel do **Fallback** (Passo 3).
+
+Este passo também corrigiu o 500 do Passo 1 (ver *Correção do Passo 1* acima): o timeout agora responde **504**.
