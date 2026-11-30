@@ -1,0 +1,21 @@
+# PASSO 6 - Grafana Tempo em modo simples (um único processo, traces guardados em disco local)
+server:
+  http_listen_port: 3200
+
+# Recebe os traces enviados pelos agentes OpenTelemetry (protocolo OTLP)
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+storage:
+  trace:
+    backend: local
+    local:
+      path: /var/tempo/traces
+    wal:
+      path: /var/tempo/wal

@@ -1,35 +1,96 @@
 name: resiliencia-passo-a-passo
 
+# -----------------------------------------------------------------------------
+# PASSO 6 - APM: configuração do agente OpenTelemetry, igual para os 4 serviços.
+# O agente é carregado pela JVM (JAVA_TOOL_OPTIONS) e instrumenta sozinho as
+# requisições HTTP que chegam e saem: nenhuma linha de código Java mudou.
+# Cada requisição vira um TRACE, enviado ao Grafana Tempo.
+# -----------------------------------------------------------------------------
+x-otel: &otel
+  JAVA_TOOL_OPTIONS: -javaagent:/otel/opentelemetry-javaagent.jar
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_TRACES_EXPORTER: otlp
+  OTEL_METRICS_EXPORTER: none     # as métricas continuam com Micrometer + Prometheus (Passo 4)
+  OTEL_LOGS_EXPORTER: none
+
+x-otel-depends: &otel-depends
+  otel-agent:
+    condition: service_completed_successfully
+
 services:
+
+  # ---------------------------------------------------------------- PASSO 6: baixa o agente OpenTelemetry uma vez
+  otel-agent:
+    image: curlimages/curl:8.11.0
+    user: root
+    command:
+      - sh
+      - -c
+      - >-
+        [ -f /otel/opentelemetry-javaagent.jar ] ||
+        curl -fsSL -o /otel/opentelemetry-javaagent.jar
+        https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v2.10.0/opentelemetry-javaagent.jar
+    volumes:
+      - otel-agent:/otel
+
+  # ---------------------------------------------------------------- serviços
   catalogo-service:
     build: ./catalogo-service
     ports:
       - "8081:8081"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: catalogo-service
+    volumes:
+      - otel-agent:/otel:ro
+    depends_on: *otel-depends
 
   pagamento-service:
     build: ./pagamento-service
     ports:
       - "8082:8082"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: pagamento-service
+    volumes:
+      - otel-agent:/otel:ro
+    depends_on: *otel-depends
 
   entrega-service:
     build: ./entrega-service
     ports:
       - "8083:8083"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: entrega-service
+    volumes:
+      - otel-agent:/otel:ro
+    depends_on: *otel-depends
 
   loja-bff:
     build: ./loja-bff
     ports:
       - "8080:8080"
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: loja-bff
       CATALOGO_URL: http://catalogo-service:8081
       PAGAMENTO_URL: http://pagamento-service:8082
       ENTREGA_URL: http://entrega-service:8083
+    volumes:
+      - otel-agent:/otel:ro
     depends_on:
-      - catalogo-service
-      - pagamento-service
-      - entrega-service
+      otel-agent:
+        condition: service_completed_successfully
+      catalogo-service:
+        condition: service_started
+      pagamento-service:
+        condition: service_started
+      entrega-service:
+        condition: service_started
 
-  # ---------------------------------------------------------------- PASSO 4: monitoramento
+  # ---------------------------------------------------------------- PASSO 4: métricas
   # Prometheus: a cada 5s busca as métricas em /actuator/prometheus de cada serviço
   prometheus:
     image: prom/prometheus:v2.55.1
@@ -42,7 +103,19 @@ services:
     depends_on:
       - loja-bff
 
-  # Grafana: painel já provisionado (datasource + dashboard), login admin / admin
+  # ---------------------------------------------------------------- PASSO 6: traces
+  # Grafana Tempo: recebe os traces dos agentes (OTLP, porta 4318) e guarda para consulta
+  tempo:
+    image: grafana/tempo:2.6.1
+    user: root
+    command:
+      - -config.file=/etc/tempo.yaml
+    ports:
+      - "3200:3200"    # API do Tempo (o Grafana consulta por aqui)
+    volumes:
+      - ./monitoring/tempo/tempo.yaml:/etc/tempo.yaml:ro
+
+  # Grafana: painel de métricas (Prometheus) + exploração de traces (Tempo), login admin / admin
   grafana:
     image: grafana/grafana:11.3.0
     ports:
@@ -56,5 +129,7 @@ services:
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
+      - tempo
 
-  # PASSO 6: aqui entra o APM (Grafana Tempo + OpenTelemetry)
+volumes:
+  otel-agent:
