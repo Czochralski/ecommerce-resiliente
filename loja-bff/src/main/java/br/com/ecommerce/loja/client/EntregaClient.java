@@ -5,6 +5,7 @@ import br.com.ecommerce.loja.common.FallbackMetrics;
 import br.com.ecommerce.loja.common.MotivoFalha;
 import br.com.ecommerce.loja.common.Resultado;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -18,7 +19,7 @@ import java.time.Instant;
 
 /**
  * Cliente HTTP do Serviço de Entrega.
- * PASSO 1: timeout. PASSO 2: Circuit Breaker. PASSO 3: fallback com tabela de frete de contingência.
+ * PASSO 1: timeout. PASSO 2: Circuit Breaker. PASSO 3: fallback com tabela de frete de contingência. PASSO 5: Retry.
  */
 @Slf4j
 @Component
@@ -37,7 +38,11 @@ public class EntregaClient {
     private static final BigDecimal FRETE_CONTINGENCIA_POR_KG = new BigDecimal("3.00");
     private static final int PRAZO_CONTINGENCIA_DIAS = 12;
 
+    // PASSO 5: @CircuitBreaker por FORA do @Retry (ordem definida no application.yml).
+    // 1) o circuito decide se a chamada pode ser feita; 2) o Retry tenta até 3 vezes;
+    // 3) só o resultado final conta na janela do circuito; 4) se falhar mesmo assim, o fallback responde.
     @CircuitBreaker(name = CIRCUIT_BREAKER, fallbackMethod = "calcularFreteFallback")
+    @Retry(name = CIRCUIT_BREAKER)
     public Resultado<FreteDto> calcularFrete(String cepDestino, double pesoKg) {
         FreteDto frete = restClient.get()
                 .uri(uri -> uri.path("/entregas/frete")

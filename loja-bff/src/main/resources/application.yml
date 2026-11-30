@@ -36,6 +36,11 @@ servicos:
 # ---------------------------------------------------------------------------
 resilience4j:
   circuitbreaker:
+    # PASSO 5: ordem dos aspectos. Número MENOR = fica POR FORA.
+    # Circuit Breaker (1) por fora do Retry (2): o circuito conta UM resultado por chamada do usuário,
+    # já depois das novas tentativas. Na ordem padrão (Retry por fora), cada tentativa contava como
+    # uma falha e 2 chamadas com 3 tentativas falhas já abriam o circuito.
+    circuit-breaker-aspect-order: 1
     configs:
       default:                                   # configuração base, herdada pelas instâncias
         sliding-window-type: COUNT_BASED
@@ -49,6 +54,8 @@ resilience4j:
         # 4xx é erro de quem chamou (produto inexistente, CEP inválido): não conta como falha
         ignore-exceptions:
           - org.springframework.web.client.HttpClientErrorException
+          # PASSO 5: recusa do bulkhead é proteção da própria loja, não falha do serviço
+          - io.github.resilience4j.bulkhead.BulkheadFullException
     instances:                                   # um Circuit Breaker por serviço; o nome liga ao @CircuitBreaker(name=...)
       catalogo:
         base-config: default
@@ -59,6 +66,34 @@ resilience4j:
         base-config: default
       entrega:
         base-config: default
+
+  # ---------------------------------------------------------------------------
+  # PASSO 5 - Retry: repete a chamada que falhou, com espera crescente (100ms, 200ms)
+  # Só na Entrega: calcular frete é idempotente (repetir não tem efeito colateral).
+  # Pagamento NÃO tem retry: repetir uma cobrança pode cobrar o cliente duas vezes.
+  # ---------------------------------------------------------------------------
+  retry:
+    retry-aspect-order: 2
+    instances:
+      entrega:
+        max-attempts: 3                          # 1 chamada + até 2 novas tentativas
+        wait-duration: 100ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2        # 100ms, depois 200ms
+        retry-exceptions:                        # só repete falhas do serviço (5xx, timeout)
+          - org.springframework.web.client.HttpServerErrorException
+          - org.springframework.web.client.ResourceAccessException
+
+  # ---------------------------------------------------------------------------
+  # PASSO 5 - Bulkhead: no máximo 3 chamadas simultâneas ao Pagamento.
+  # A 4ª é recusada na hora (sem fila) e vai para o fallback (pagamento PENDENTE).
+  # Assim o Pagamento lento nunca ocupa mais que 3 das 10 threads da loja.
+  # ---------------------------------------------------------------------------
+  bulkhead:
+    instances:
+      pagamento:
+        max-concurrent-calls: 3
+        max-wait-duration: 0
 
 management:
   endpoints:

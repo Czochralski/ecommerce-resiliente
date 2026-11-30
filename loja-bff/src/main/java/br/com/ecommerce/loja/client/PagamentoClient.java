@@ -5,6 +5,7 @@ import br.com.ecommerce.loja.client.dto.PagamentoRequestDto;
 import br.com.ecommerce.loja.common.FallbackMetrics;
 import br.com.ecommerce.loja.common.MotivoFalha;
 import br.com.ecommerce.loja.common.Resultado;
+import io.github.resilience4j.bulkhead.annotation.Bulkhead;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -21,7 +22,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Cliente HTTP do Serviço de Pagamento.
- * PASSO 1: timeout. PASSO 2: Circuit Breaker. PASSO 3: fallback que registra o pagamento como PENDENTE.
+ * PASSO 1: timeout. PASSO 2: Circuit Breaker. PASSO 3: fallback que registra o pagamento como PENDENTE. PASSO 5: Bulkhead.
  */
 @Slf4j
 @Component
@@ -39,6 +40,9 @@ public class PagamentoClient {
     private final List<PagamentoDto> pendentes = new CopyOnWriteArrayList<>();
 
     @CircuitBreaker(name = CIRCUIT_BREAKER, fallbackMethod = "processarFallback")
+    // PASSO 5: no máximo 3 pagamentos em andamento ao mesmo tempo (application.yml, resilience4j.bulkhead).
+    // Acima disso, BulkheadFullException -> fallback (PENDENTE), sem ocupar mais threads da loja.
+    @Bulkhead(name = CIRCUIT_BREAKER)
     public Resultado<PagamentoDto> processar(PagamentoRequestDto request) {
         PagamentoDto pagamento = restClient.post()
                 .uri("/pagamentos")
